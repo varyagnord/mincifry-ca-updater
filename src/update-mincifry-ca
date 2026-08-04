@@ -1,0 +1,412 @@
+#!/usr/bin/bash
+
+set -Eeuo pipefail
+IFS=$'\n\t'
+umask 077
+
+readonly SOURCE_URL='https://gu-st.ru/content/Other/doc/russiantrustedca.pem'
+readonly CONFIG_FILE='/etc/mincifry-ca-updater.conf'
+readonly ROOT_DEST='/etc/pki/ca-trust/source/anchors/russian-trusted-root-ca.crt'
+readonly SUB_DEST='/etc/pki/ca-trust/source/anchors/russian-trusted-sub-ca.crt'
+readonly STATE_DIR='/var/lib/mincifry-ca-updater'
+readonly STATE_FILE="${STATE_DIR}/last-success.env"
+readonly LOCK_FILE='/run/mincifry-ca-updater.lock'
+readonly EXPECTED_ROOT_DN='CN=Russian Trusted Root CA,O=The Ministry of Digital Development and Communications,C=RU'
+readonly EXPECTED_SUB_DN='CN=Russian Trusted Sub CA,O=The Ministry of Digital Development and Communications,C=RU'
+
+CHECK_ONLY=0
+NSS_USERS=()
+TEMP_DIR=''
+
+log() {
+    printf '%s mincifry-ca-updater: %s\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$*"
+}
+
+fail() {
+    log "ERROR: $*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: update-mincifry-ca [--check-only]
+
+Downloads and validates the official Russian Trusted CA bundle. By default,
+updates Fedora's trust store and configured per-user NSS databases. With
+--check-only, validates the remote bundle without changing the system.
+EOF
+}
+
+cleanup() {
+    if [[ -n "${TEMP_DIR}" && -d "${TEMP_DIR}" && "${TEMP_DIR}" == /var/tmp/mincifry-ca-update.* ]]; then
+        rm -rf -- "${TEMP_DIR}"
+    fi
+}
+
+trap cleanup EXIT
+
+fingerprint() {
+    openssl x509 -in "$1" -noout -fingerprint -sha256 | sed 's/^.*=//'
+}
+
+compact_fingerprint() {
+    fingerprint "$1" | tr -d ':'
+}
+
+certificate_subject() {
+    openssl x509 -in "$1" -noout -subject -nameopt RFC2253 | sed 's/^subject=//'
+}
+
+certificate_issuer() {
+    openssl x509 -in "$1" -noout -issuer -nameopt RFC2253 | sed 's/^issuer=//'
+}
+
+certificate_expiry_epoch() {
+    local expiry
+    expiry="$(openssl x509 -in "$1" -noout -enddate | sed 's/^notAfter=//')"
+    date --utc --date="${expiry}" '+%s'
+}
+
+warn_if_expiring() {
+    local cert="$1"
+    local label="$2"
+    local now expiry remaining_days
+
+    now="$(date --utc '+%s')"
+    expiry="$(certificate_expiry_epoch "${cert}")"
+    remaining_days=$(((expiry - now) / 86400))
+    if ((remaining_days < 60)); then
+        log "WARNING: ${label} expires in ${remaining_days} days; the official source has not published a longer-lived replacement yet"
+    fi
+}
+
+validate_ca_properties() {
+    local cert="$1"
+    local details signature_algorithm
+
+    openssl x509 -in "${cert}" -noout >/dev/null 2>&1 || return 1
+    openssl x509 -in "${cert}" -checkend 0 -noout >/dev/null 2>&1 || return 1
+
+    details="$(openssl x509 -in "${cert}" -noout -text)"
+    grep -A2 'X509v3 Basic Constraints' <<<"${details}" | grep -q 'CA:TRUE' || return 1
+    grep -A2 'X509v3 Key Usage' <<<"${details}" | grep -q 'Certificate Sign' || return 1
+
+    signature_algorithm="$(awk -F': ' '/Signature Algorithm/{print $2; exit}' <<<"${details}")"
+    [[ -n "${signature_algorithm}" ]] || return 1
+    [[ "${signature_algorithm,,}" != *md5* ]] || return 1
+    [[ "${signature_algorithm,,}" != *sha1* ]] || return 1
+}
+
+split_bundle() {
+    local bundle="$1"
+    local output_dir="$2"
+    local count_file="${output_dir}/count"
+
+    awk -v output_dir="${output_dir}" -v count_file="${count_file}" '
+        BEGIN { inside = 0; count = 0; invalid = 0 }
+        /^-----BEGIN CERTIFICATE-----$/ {
+            if (inside) { invalid = 1; next }
+            inside = 1
+            count++
+            file = sprintf("%s/cert-%02d.pem", output_dir, count)
+            print > file
+            next
+        }
+        /^-----END CERTIFICATE-----$/ {
+            if (!inside) { invalid = 1; next }
+            print > file
+            close(file)
+            inside = 0
+            next
+        }
+        {
+            if (inside) {
+                print > file
+            } else if ($0 !~ /^[[:space:]]*$/) {
+                invalid = 1
+            }
+        }
+        END {
+            if (inside || invalid || count < 2 || count > 8) exit 1
+            print count > count_file
+        }
+    ' "${bundle}" || return 1
+
+    [[ -s "${count_file}" ]]
+}
+
+select_valid_pair() {
+    local cert subject issuer root sub root_expiry sub_expiry
+    local best_root_expiry=0
+    local best_sub_expiry=0
+    local -a roots=()
+    local -a subs=()
+
+    for cert in "${TEMP_DIR}"/cert-*.pem; do
+        validate_ca_properties "${cert}" || fail "Downloaded certificate failed CA, validity, key-usage, or signature-algorithm validation"
+        subject="$(certificate_subject "${cert}")"
+        issuer="$(certificate_issuer "${cert}")"
+
+        case "${subject}" in
+            "${EXPECTED_ROOT_DN}")
+                [[ "${issuer}" == "${EXPECTED_ROOT_DN}" ]] || fail 'Root certificate is not self-issued'
+                openssl verify -no-CAfile -no-CApath -trusted "${cert}" "${cert}" >/dev/null 2>&1 || fail 'Root certificate is not self-signed'
+                roots+=("${cert}")
+                ;;
+            "${EXPECTED_SUB_DN}")
+                [[ "${issuer}" == "${EXPECTED_ROOT_DN}" ]] || fail 'Sub CA has an unexpected issuer'
+                subs+=("${cert}")
+                ;;
+            *)
+                fail "Unexpected certificate subject: ${subject}"
+                ;;
+        esac
+    done
+
+    ((${#roots[@]} > 0)) || fail 'No valid Russian Trusted Root CA found'
+    ((${#subs[@]} > 0)) || fail 'No valid Russian Trusted Sub CA found'
+
+    SELECTED_ROOT=''
+    SELECTED_SUB=''
+    for sub in "${subs[@]}"; do
+        for root in "${roots[@]}"; do
+            if openssl verify -no-CAfile -no-CApath -trusted "${root}" "${sub}" >/dev/null 2>&1; then
+                root_expiry="$(certificate_expiry_epoch "${root}")"
+                sub_expiry="$(certificate_expiry_epoch "${sub}")"
+                if ((sub_expiry > best_sub_expiry ||
+                    (sub_expiry == best_sub_expiry && root_expiry > best_root_expiry))); then
+                    best_sub_expiry=${sub_expiry}
+                    best_root_expiry=${root_expiry}
+                    SELECTED_ROOT="${root}"
+                    SELECTED_SUB="${sub}"
+                fi
+            fi
+        done
+    done
+
+    [[ -n "${SELECTED_ROOT}" && -n "${SELECTED_SUB}" ]] || fail 'No cryptographically valid Root CA -> Sub CA pair found'
+}
+
+same_certificate() {
+    local first="$1"
+    local second="$2"
+    [[ -s "${first}" && -s "${second}" ]] || return 1
+    [[ "$(compact_fingerprint "${first}")" == "$(compact_fingerprint "${second}")" ]]
+}
+
+atomic_install_certificate() {
+    local source="$1"
+    local destination="$2"
+    local staged="${destination}.new.$$"
+
+    install -o root -g root -m 0644 "${source}" "${staged}" || return 1
+    restorecon "${staged}" >/dev/null 2>&1 || true
+    mv -f -- "${staged}" "${destination}" || return 1
+    restorecon "${destination}" >/dev/null 2>&1 || true
+}
+
+restore_system_backup() {
+    local backup_dir="$1"
+
+    log "Restoring trust-store backup from ${backup_dir}"
+    if [[ -f "${backup_dir}/root.crt" ]]; then
+        atomic_install_certificate "${backup_dir}/root.crt" "${ROOT_DEST}" || true
+    else
+        rm -f -- "${ROOT_DEST}"
+    fi
+    if [[ -f "${backup_dir}/sub.crt" ]]; then
+        atomic_install_certificate "${backup_dir}/sub.crt" "${SUB_DEST}" || true
+    else
+        rm -f -- "${SUB_DEST}"
+    fi
+    update-ca-trust extract || true
+}
+
+update_system_store() {
+    local root_changed=0
+    local sub_changed=0
+    local timestamp backup_dir
+
+    same_certificate "${SELECTED_ROOT}" "${ROOT_DEST}" || root_changed=1
+    same_certificate "${SELECTED_SUB}" "${SUB_DEST}" || sub_changed=1
+
+    SYSTEM_CHANGED=0
+    if ((root_changed || sub_changed)); then
+        SYSTEM_CHANGED=1
+        timestamp="$(date --utc '+%Y%m%dT%H%M%SZ')"
+        backup_dir="${STATE_DIR}/backups/${timestamp}"
+        install -d -o root -g root -m 0700 "${backup_dir}"
+        [[ ! -f "${ROOT_DEST}" ]] || cp -a -- "${ROOT_DEST}" "${backup_dir}/root.crt"
+        [[ ! -f "${SUB_DEST}" ]] || cp -a -- "${SUB_DEST}" "${backup_dir}/sub.crt"
+
+        log "Installing validated certificate update; backup: ${backup_dir}"
+        if ! atomic_install_certificate "${SELECTED_ROOT}" "${ROOT_DEST}" ||
+           ! atomic_install_certificate "${SELECTED_SUB}" "${SUB_DEST}" ||
+           ! update-ca-trust extract ||
+           ! openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "${SUB_DEST}" >/dev/null 2>&1; then
+            restore_system_backup "${backup_dir}"
+            fail 'System trust-store update failed and was rolled back'
+        fi
+    else
+        log 'System trust store is already current'
+        if ! openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "${SUB_DEST}" >/dev/null 2>&1; then
+            log 'Rebuilding Fedora CA extraction because verification was stale'
+            update-ca-trust extract
+            openssl verify -CAfile /etc/ssl/certs/ca-certificates.crt "${SUB_DEST}" >/dev/null 2>&1 || fail 'System trust verification failed after rebuild'
+        fi
+    fi
+}
+
+nss_export_fingerprint() {
+    local user="$1"
+    local database="$2"
+    local nickname="$3"
+    local export_file="${TEMP_DIR}/nss-export-${RANDOM}-${RANDOM}.pem"
+
+    if runuser -u "${user}" -- certutil -L -d "sql:${database}" -n "${nickname}" -a >"${export_file}" 2>/dev/null; then
+        compact_fingerprint "${export_file}"
+    fi
+    rm -f -- "${export_file}"
+}
+
+nss_replace_certificate() {
+    local user="$1"
+    local database="$2"
+    local nickname="$3"
+    local trust_flags="$4"
+    local certificate="$5"
+    local expected current staged staged_current suffix
+
+    expected="$(compact_fingerprint "${certificate}")"
+    current="$(nss_export_fingerprint "${user}" "${database}" "${nickname}" || true)"
+    if [[ "${current}" == "${expected}" ]]; then
+        return 0
+    fi
+
+    suffix="${expected:0:12}"
+    staged="${nickname} (pending ${suffix})"
+    staged_current="$(nss_export_fingerprint "${user}" "${database}" "${staged}" || true)"
+    if [[ -n "${staged_current}" && "${staged_current}" != "${expected}" ]]; then
+        runuser -u "${user}" -- certutil -D -d "sql:${database}" -n "${staged}" || return 1
+        staged_current=''
+    fi
+
+    if [[ "${staged_current}" != "${expected}" ]]; then
+        runuser -u "${user}" -- certutil -A -d "sql:${database}" -n "${staged}" -t "${trust_flags}" -i "${certificate}" || return 1
+    fi
+    [[ "$(nss_export_fingerprint "${user}" "${database}" "${staged}" || true)" == "${expected}" ]] || return 1
+
+    if [[ -n "${current}" ]]; then
+        runuser -u "${user}" -- certutil -D -d "sql:${database}" -n "${nickname}" || return 1
+    fi
+    runuser -u "${user}" -- certutil --rename -d "sql:${database}" -n "${staged}" --new-n "${nickname}" || return 1
+    [[ "$(nss_export_fingerprint "${user}" "${database}" "${nickname}" || true)" == "${expected}" ]]
+}
+
+update_nss_databases() {
+    local user uid user_home database
+
+    for user in "${NSS_USERS[@]}"; do
+        [[ "${user}" =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "Unsafe NSS user name in ${CONFIG_FILE}: ${user}"
+        uid="$(id -u "${user}" 2>/dev/null)" || fail "Configured NSS user does not exist: ${user}"
+        ((uid >= 1000)) || fail "Refusing to modify NSS database for system user: ${user}"
+        user_home="$(getent passwd "${user}" | cut -d: -f6)"
+        [[ -n "${user_home}" && "${user_home}" == /* ]] || fail "Cannot determine home directory for ${user}"
+        database="${user_home}/.pki/nssdb"
+
+        if [[ ! -d "${database}" || ! -f "${database}/cert9.db" ]]; then
+            log "Skipping absent NSS database for ${user}: ${database}"
+            continue
+        fi
+
+        log "Synchronizing NSS trust database for ${user}"
+        nss_replace_certificate "${user}" "${database}" 'Russian Trusted Root CA' 'C,,' "${ROOT_DEST}" || fail "Failed to update Root CA in NSS database for ${user}"
+        nss_replace_certificate "${user}" "${database}" 'Russian Trusted Sub CA' ',,' "${SUB_DEST}" || fail "Failed to update Sub CA in NSS database for ${user}"
+    done
+}
+
+write_state() {
+    local staged_state="${STATE_FILE}.new.$$"
+    local root_expiry sub_expiry
+
+    root_expiry="$(openssl x509 -in "${ROOT_DEST}" -noout -enddate | sed 's/^notAfter=//')"
+    sub_expiry="$(openssl x509 -in "${SUB_DEST}" -noout -enddate | sed 's/^notAfter=//')"
+    {
+        printf 'LAST_SUCCESS=%q\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+        printf 'SOURCE_URL=%q\n' "${SOURCE_URL}"
+        printf 'BUNDLE_SHA256=%q\n' "$(sha256sum "${TEMP_DIR}/bundle.pem" | awk '{print $1}')"
+        printf 'ROOT_SHA256=%q\n' "$(compact_fingerprint "${ROOT_DEST}")"
+        printf 'ROOT_NOT_AFTER=%q\n' "${root_expiry}"
+        printf 'SUB_SHA256=%q\n' "$(compact_fingerprint "${SUB_DEST}")"
+        printf 'SUB_NOT_AFTER=%q\n' "${sub_expiry}"
+        printf 'SYSTEM_CHANGED=%q\n' "${SYSTEM_CHANGED}"
+    } >"${staged_state}"
+    chmod 0600 "${staged_state}"
+    mv -f -- "${staged_state}" "${STATE_FILE}"
+    restorecon "${STATE_FILE}" >/dev/null 2>&1 || true
+}
+
+main() {
+    local argument config_uid config_mode bundle_size cert_count
+
+    for argument in "$@"; do
+        case "${argument}" in
+            --check-only) CHECK_ONLY=1 ;;
+            --help|-h) usage; exit 0 ;;
+            *) usage >&2; fail "Unknown argument: ${argument}" ;;
+        esac
+    done
+
+    [[ "${EUID}" -eq 0 ]] || fail 'This updater must run as root'
+    for command_name in curl openssl certutil runuser getent flock update-ca-trust restorecon sha256sum awk sed grep date; do
+        command -v "${command_name}" >/dev/null 2>&1 || fail "Required command is missing: ${command_name}"
+    done
+
+    exec 9>"${LOCK_FILE}"
+    flock -n 9 || fail 'Another update is already running'
+
+    if [[ -e "${CONFIG_FILE}" ]]; then
+        config_uid="$(stat -c '%u' "${CONFIG_FILE}")"
+        config_mode="$(stat -c '%a' "${CONFIG_FILE}")"
+        [[ "${config_uid}" == '0' ]] || fail "Configuration must be owned by root: ${CONFIG_FILE}"
+        (((8#${config_mode} & 8#022) == 0)) || fail "Configuration must not be group/world-writable: ${CONFIG_FILE}"
+        # shellcheck source=/dev/null
+        source "${CONFIG_FILE}"
+    fi
+    declare -p NSS_USERS 2>/dev/null | grep -q '^declare -a' || fail 'NSS_USERS must be a Bash array'
+
+    install -d -o root -g root -m 0700 "${STATE_DIR}" "${STATE_DIR}/backups"
+    TEMP_DIR="$(mktemp -d /var/tmp/mincifry-ca-update.XXXXXX)"
+
+    log "Downloading official CA bundle from ${SOURCE_URL}"
+    curl --fail --silent --show-error \
+        --proto '=https' --tlsv1.2 \
+        --connect-timeout 15 --max-time 60 \
+        --max-filesize 1048576 \
+        --output "${TEMP_DIR}/bundle.pem" \
+        "${SOURCE_URL}"
+
+    bundle_size="$(stat -c '%s' "${TEMP_DIR}/bundle.pem")"
+    ((bundle_size >= 1000 && bundle_size <= 1048576)) || fail "Unexpected bundle size: ${bundle_size} bytes"
+    split_bundle "${TEMP_DIR}/bundle.pem" "${TEMP_DIR}" || fail 'Bundle is not a clean PEM file containing 2-8 certificates'
+    cert_count="$(<"${TEMP_DIR}/count")"
+    log "Downloaded ${bundle_size} bytes containing ${cert_count} certificates"
+
+    select_valid_pair
+    log "Validated Root SHA-256 $(fingerprint "${SELECTED_ROOT}")"
+    log "Validated Sub  SHA-256 $(fingerprint "${SELECTED_SUB}")"
+    warn_if_expiring "${SELECTED_ROOT}" 'Russian Trusted Root CA'
+    warn_if_expiring "${SELECTED_SUB}" 'Russian Trusted Sub CA'
+
+    if ((CHECK_ONLY)); then
+        log 'Check-only validation completed; no system changes made'
+        exit 0
+    fi
+
+    update_system_store
+    update_nss_databases
+    write_state
+    log 'Certificate update and verification completed successfully'
+}
+
+main "$@"

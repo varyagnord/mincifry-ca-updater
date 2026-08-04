@@ -1,0 +1,32 @@
+name: Проверка
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Установить анализаторы
+        run: sudo apt-get update && sudo apt-get install -y shellcheck jq
+      - name: Проверить shell-скрипты
+        run: |
+          shellcheck src/update-mincifry-ca install.sh uninstall.sh tests/smoke.sh
+          bash tests/smoke.sh
+
+  fedora-online-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверить официальный комплект в Fedora
+        run: |
+          docker run --rm \
+            --volume "$PWD:/workspace:ro" \
+            fedora:44 \
+            bash -lc 'dnf -y install curl openssl nss-tools p11-kit ca-certificates policycoreutils coreutils util-linux shadow-utils && /workspace/src/update-mincifry-ca --check-only'

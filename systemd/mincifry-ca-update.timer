@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily check for Russian Trusted CA certificate updates
+
+[Timer]
+OnCalendar=daily
+Persistent=yes
+RandomizedDelaySec=2h
+AccuracySec=30min
+Unit=mincifry-ca-update.service
+
+[Install]
+WantedBy=timers.target

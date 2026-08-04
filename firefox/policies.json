@@ -1,0 +1,9 @@
+{
+  "policies": {
+    "SecurityDevices": {
+      "Add": {
+        "System Trust": "/usr/lib64/pkcs11/p11-kit-trust.so"
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+*.swp
+*.tmp
+*~
+.idea/
+.vscode/
+dist/

@@ -1,0 +1,18 @@
+name: Проверка
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-cloud-runner
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверить shell-скрипты
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck jq
+          shellcheck src/update-mincifry-ca install.sh uninstall.sh tests/smoke.sh
+          bash tests/smoke.sh
